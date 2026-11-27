@@ -1,0 +1,22 @@
+%% @layer auth/session
+%% @parent auth
+%% @title auth · Session
+%% @summary refresh() now asks TokenStore to rotate; old token is revoked.
+flowchart TB
+  refresh["Session.refresh()"]:::modified
+  validate["Session.validate()"]
+  rotate["TokenStore.rotate()"]:::added
+  revoke["TokenStore.revoke()"]:::added
+  sign["Signer.sign()"]
+  load["UserRepo.load()"]
+  refresh --> validate
+  refresh --> rotate
+  rotate --> revoke
+  rotate --> sign
+  validate --> load
+  %% @desc refresh calls rotate(), drops in-place re-sign
+  %% @desc rotate new: issue + persist next token
+  %% @desc revoke new: revoke previous token
+  click refresh "diff:src/auth/session.py"
+  click rotate "diff:src/auth/token_store.py"
+  click revoke "diff:src/auth/token_store.py"

@@ -1,0 +1,4 @@
+{
+  "description": "visual-reviewer hooks module",
+  "modules": ["./register.ts"]
+}

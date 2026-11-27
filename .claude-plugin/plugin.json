@@ -1,0 +1,6 @@
+{
+  "name": "visual-reviewer",
+  "version": "0.1.0",
+  "description": "Layered, clickable architecture diagrams for reviewing large changesets in the terminal",
+  "author": { "name": "Armand Li" }
+}

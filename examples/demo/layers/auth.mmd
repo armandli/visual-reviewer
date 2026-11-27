@@ -1,0 +1,23 @@
+%% @layer auth
+%% @parent overview
+%% @title auth
+%% @summary New TokenStore; Session.refresh() now rotates tokens via TokenStore.
+flowchart LR
+  session["Session"]:::modified
+  store["TokenStore"]:::added
+  signer["Signer"]
+  policy["RotationPolicy"]:::added
+  user["UserRepo"]
+  db_ext["db"]:::external
+  session -->|refresh| store
+  session --> signer
+  store --> policy
+  store -->|persist| db_ext
+  session --> user
+  user --> db_ext
+  %% @desc session refresh() rotates token
+  %% @desc store Stores + rotates refresh tokens
+  %% @desc policy Max age, reuse detection
+  click session "layer:auth/session"
+  click store "diff:src/auth/token_store.py"
+  click policy "diff:src/auth/policy.py"

@@ -1,0 +1,24 @@
+%% @layer overview
+%% @title Overview
+%% @summary Adds refresh-token rotation to auth; API routes adopt it, legacy auth removed.
+flowchart TB
+  cli["cli"]
+  api["api"]:::modified
+  auth["auth"]:::modified
+  db["db"]
+  legacy["legacy_auth"]:::removed
+  metrics["metrics"]
+  cfg["config"]
+  cli --> api
+  api -->|uses| auth
+  api --> metrics
+  auth --> db
+  auth -.->|reads| cfg
+  api --> cfg
+  legacy --> db
+  %% @desc api Routes call refresh()
+  %% @desc auth Token rotation on refresh
+  %% @desc legacy Removed, superseded by auth
+  click api "layer:api"
+  click auth "layer:auth"
+  click db "layer:db"
