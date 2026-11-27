@@ -75,3 +75,23 @@ test('a real pointer click on a node selects it', async ($, on) => {
   expect(JSON.stringify(await ui.drawn({ in: OV }))).toContain('Routes call refresh()  · click again: open layer')
   await ui.unmount()
 })
+
+test('/vr close and q close the workspace: its row draws nothing', async ($, on) => {
+  engine(on)
+  on('ui.render', { component: 'Placed' }, () => ({ type: 'Box', props: {}, children: [] }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'vr', args: 'demo' })
+  const ui = await $.ui.mount({ plugin: 'visual-reviewer', surface: 'terminal', component: 'Placed', requestId: 'ws-1', props })
+  expect(JSON.stringify(await ui.find({ type: 'Client', key: 'ws-hdr' }))).toContain('ws-hdr')
+  const res = await $.command.run({ command: 'vr', args: 'close' })
+  expect(res.text).toBe('closed')
+  expect(JSON.stringify(await ui.find({ type: 'Client', key: 'ws-hdr' }) ?? null)).toBe('null')
+  expect((await $.command.run({ command: 'vr', args: 'close' })).text).toBe('no workspace is open')
+  // q inside a fresh workspace closes it too
+  await $.command.run({ command: 'vr', args: 'demo' })
+  const ui2 = await $.ui.mount({ plugin: 'visual-reviewer', surface: 'terminal', component: 'Placed', requestId: 'ws-2', props: { id: 'ws-2', plugin: 'visual-reviewer' } })
+  await ui2.post({ t: 'key', key: 'q' }, { in: 'ws-hdr' })
+  expect(JSON.stringify(await ui2.find({ type: 'Client', key: 'ws-hdr' }) ?? null)).toBe('null')
+  await ui.unmount()
+  await ui2.unmount()
+})

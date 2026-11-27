@@ -15,6 +15,7 @@ claude --plugin-dir /path/to/visual-reviewer      # in the repository to review
 /vr <commit>           that commit against its parent
 /vr <a>..<b>           a range
 /vr <...> --fresh      generate again, ignoring the caches
+/vr close              close the workspace
 /vr demo               the bundled demo layers
 ```
 
@@ -24,8 +25,8 @@ work); later ones open at once from `.visual-review/` in the reviewed repository
 
 In the workspace: click a box to select it (its note shows in the pane footer), click it
 again to open its layer, or its diff at the bottom. `?` lists every key: `n`/`p` next
-change (or hunk), `u` unified / side-by-side diff, `x` close, `[` `]` focus, `z` zoom,
-`hjkl` scroll, `f`/`b` page, `+`/`-` height.
+change (or hunk), `u` unified / side-by-side diff, `x` close a pane, `[` `]` focus, `z` zoom,
+`hjkl` scroll, `f`/`b` page, `+`/`-` height, `q` close the whole workspace (or `/vr close`).
 
 Colours: NEW green, MOD yellow, DEL red, unchanged parts plain; in diffs, a brighter band
 marks the words that changed inside a line.

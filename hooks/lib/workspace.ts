@@ -54,7 +54,7 @@ export type WS = {
   now: number
 }
 
-export const HINT = 'click select · click again open · x close · [ ] focus · hjkl scroll · f/b page · n/p next · u view · z zoom · ? help'
+export const HINT = 'click select · click again open · x close · [ ] focus · hjkl scroll · f/b page · n/p next · u view · z zoom · q close · ? help'
 
 export function newWorkspace(label: string, root: string, rootLayer: string, width: number, height: number): WS {
   return {
@@ -189,6 +189,7 @@ const HELP: [string, number][] = [
   ['  z                     zoom the focused pane to full width', INK.TEXT],
   ['  + / -                 taller / shorter workspace', INK.TEXT],
   ['  ?                     this help', INK.TEXT],
+  ['  q                     close the workspace (or /vr close)', INK.TEXT],
   ['', INK.TEXT],
   ['Colours', INK.TITLE],
   ['  NEW added   MOD modified   DEL removed   plain = unchanged   dashed dim = outside this layer', INK.TEXT],

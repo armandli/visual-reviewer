@@ -30,6 +30,19 @@ let job: Job | undefined
 let ticker: { cancel: () => void } | undefined
 let lastColumns = 160
 const ourAgents = new Set<string>() // every generator agent this session started
+const closedRows = new Set<string>() // rows the person closed: they draw nothing
+
+// Closes the workspace: its row draws nothing from now on (the engine keeps rows, so an
+// empty one is how a row goes away). A running generation carries on and opens a new row.
+function closeWorkspace(): string {
+  if (!rowId) return 'visual-reviewer: no workspace is open'
+  closedRows.add(rowId)
+  rowId = undefined
+  ws = undefined
+  return job && job.stage !== 'done' && job.stage !== 'failed'
+    ? `visual-reviewer: closed; ${job.label} is still generating and opens when it is ready`
+    : 'visual-reviewer: closed'
+}
 
 const TOOL = 'mcp__visual-reviewer__'
 
@@ -171,7 +184,7 @@ async function openWorkspace($, label: string, root: string, columns: number, cs
   if (!keepRow) sized = false
   await loadChangeset($)
   await loadMissing($)
-  if (keepRow && rowId) { $.ui.invalidate('ui.render'); return undefined }
+  if (keepRow && rowId && !closedRows.has(rowId)) { $.ui.invalidate('ui.render'); return undefined }
   return placeRow($)
 }
 
@@ -429,6 +442,39 @@ async function runTool($, name: string, inp: Record<string, unknown>): Promise<s
   return `unknown tool ${name}`
 }
 
+// /vr: open, generate, or close
+async function vrCommand($, e): Promise<{ text?: string }> {
+  const words = e.args.trim().split(/\s+/).filter(Boolean)
+  const fresh = words.includes('--fresh')
+  const args = words.filter(w => w !== '--fresh').join(' ')
+  const columns = e.presentation?.columns ?? 160
+  lastColumns = columns
+  if (args === 'close') {
+    const text = closeWorkspace()
+    $.ui.invalidate('ui.render')
+    return { text }
+  }
+  const note = e.presentation && !e.presentation.isFullscreen
+    ? 'visual-reviewer: clicks and keys need the fullscreen layout (/tui fullscreen); the workspace draws read-only here.'
+    : undefined
+  if (args === 'demo') {
+    const err = await openWorkspace($, 'demo', `${$.plugin.root}/examples/demo`, columns)
+    return { text: err ?? note ?? '' }
+  }
+  const cwd = await $.session.cwd()
+  const repo = await git($, cwd, ['rev-parse', '--show-toplevel'])
+  if (!repo) return { text: `visual-reviewer: ${cwd} is not inside a git repository` }
+  const r = await resolveChangeset($, repo, args)
+  if ('error' in r) return { text: `visual-reviewer: ${r.error}` }
+  const root = `${repo}/.visual-review/${r.key}`
+  if (!fresh && (await $.fs.exists(layerPath(root, 'overview')))) {
+    const err = await openWorkspace($, r.label, root, columns, r.cs)
+    return { text: err ?? note ?? '' }
+  }
+  const err = await generate($, r.key, r.label, r.cs, fresh)
+  return { text: err ?? note ?? '' }
+}
+
 // ---- hooks ---------------------------------------------------------------------------------
 
 
@@ -437,39 +483,17 @@ export function register(on) {
     await $.command.register({
       name: 'vr',
       description: 'Visual review: layered architecture diagrams of a changeset (generated on first use)',
-      argumentHint: '[<branch> | <commit> | <a>..<b>] [--fresh] | demo',
+      argumentHint: '[<branch> | <commit> | <a>..<b>] [--fresh] | close | demo',
     })
     for (const t of TOOLS) await $.tool.register(t)
     return next(e)
   })
 
+  // the engine names the plugin above a command's answer, so the answer leaves it out
   on('command.run', { command: 'vr' }, async ($, e) => {
-    const words = e.args.trim().split(/\s+/).filter(Boolean)
-    const fresh = words.includes('--fresh')
-    const args = words.filter(w => w !== '--fresh').join(' ')
-    const columns = e.presentation?.columns ?? 160
-    lastColumns = columns
-    const note = e.presentation && !e.presentation.isFullscreen
-      ? 'visual-reviewer: clicks and keys need the fullscreen layout (/tui fullscreen); the workspace draws read-only here.'
-      : undefined
-    if (args === 'demo') {
-      const err = await openWorkspace($, 'demo', `${$.plugin.root}/examples/demo`, columns)
-      return { text: err ?? note ?? '' }
-    }
-    const cwd = await $.session.cwd()
-    const repo = await git($, cwd, ['rev-parse', '--show-toplevel'])
-    if (!repo) return { text: `visual-reviewer: ${cwd} is not inside a git repository` }
-    const r = await resolveChangeset($, repo, args)
-    if ('error' in r) return { text: `visual-reviewer: ${r.error}` }
-    const root = `${repo}/.visual-review/${r.key}`
-    if (!fresh && (await $.fs.exists(layerPath(root, 'overview')))) {
-      const err = await openWorkspace($, r.label, root, columns, r.cs)
-      return { text: err ?? note ?? '' }
-    }
-    const err = await generate($, r.key, r.label, r.cs, fresh)
-    return { text: err ?? note ?? '' }
+    const r = await vrCommand($, e)
+    return r.text ? { text: r.text.replace(/^visual-reviewer: /, '') } : r
   })
-
   // the generator's own tools: answered here, never by the engine
   on('tool.call', { tool: /^mcp__visual-reviewer__vr_/ }, async ($, e) => {
     const name = String(e.tool).slice(TOOL.length)
@@ -524,6 +548,7 @@ export function register(on) {
 
   on('ui.render', { component: 'Placed' }, async ($, e, next) => {
     if (e.props.plugin !== $.plugin.name) return next(e)
+    if (closedRows.has(e.props.id)) return next(e) // a closed row draws nothing
     const { Box, Text, Client } = $.ui.resolve(e)
     if (!ws || e.props.id !== rowId) {
       const why = ws ? 'this workspace moved further down' : 'workspace closed (plugin reloaded) · run /vr again'
@@ -572,6 +597,10 @@ export function register(on) {
       ws.width = Math.max(40, d.w)
     } else if (d.t === 'click') {
       clickRegion(ws, d.kind ?? 0, d.pane ?? -1, d.id ?? '')
+    } else if (d.t === 'key' && d.key === 'q') {
+      closeWorkspace()
+      $.ui.invalidate('ui.render')
+      return {}
     } else if (d.t === 'key' && d.key) {
       if (!handleKey(ws, d.key)) return {}
     } else return {}
