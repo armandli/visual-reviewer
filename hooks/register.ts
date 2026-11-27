@@ -17,8 +17,9 @@ import {
 import { parseLayer } from './lib/mermaid.ts'
 import { PALETTE, INK } from './lib/palette.ts'
 import { isTestPath, parseTestsJson } from './lib/tests.ts'
+import { answerPrompt, promptContext } from './lib/ask.ts'
 import {
-  clickRegion, frame, handleKey, layerPath, missingDiffs, missingLayers, missingSources, newWorkspace, progressWorkspace,
+  clickRegion, focusOf, frame, handleKey, layerPath, missingDiffs, missingLayers, missingSources, newWorkspace, progressWorkspace,
   setDiffText, setSourceText, type Changeset, type WS,
 } from './lib/workspace.ts'
 
@@ -184,6 +185,7 @@ async function openWorkspace($, label: string, root: string, columns: number, cs
   if (!keepRow) sized = false
   await loadChangeset($)
   await loadMissing($)
+  await loadQA($)
   if (keepRow && rowId && !closedRows.has(rowId)) { $.ui.invalidate('ui.render'); return undefined }
   return placeRow($)
 }
@@ -405,8 +407,20 @@ const TOOLS = [
   },
 ]
 
-async function runTool($, name: string, inp: Record<string, unknown>): Promise<string> {
-  if (!job) return 'visual-reviewer: no review is being generated right now.'
+async function runTool($, name: string, inp: Record<string, unknown>, scope: NonNullable<ReturnType<typeof toolScope>>): Promise<string> {
+  if (name === 'vr_diff') {
+    const path = String(inp.path ?? '')
+    const c = scope.changed.get(path)
+    if (!c) return `"${path}" is not changed in this changeset. Changed files: ${[...scope.changed.keys()].slice(0, 40).join(', ')}`
+    const untracked = !scope.head && c.kind === 'A' && c.added === 0
+    const r = await diffText($, { repo: scope.repo, base: scope.base, head: scope.head }, path, untracked)
+    if ('error' in r) return `git diff failed: ${r.error}`
+    const PAGE = 30000
+    const pages = Math.max(1, Math.ceil(r.text.length / PAGE))
+    const page = Math.min(pages, Math.max(1, Number(inp.page ?? 1) || 1))
+    return `diff of ${path}, page ${page} of ${pages}${page < pages ? ' (ask for the next page)' : ''}:\n` + r.text.slice((page - 1) * PAGE, page * PAGE)
+  }
+  if (!job || !scope.generator) return 'visual-reviewer: this tool belongs to the /vr generator.'
   if (name === 'vr_write_layer') {
     const id = String(inp.id ?? '')
     const r = writeLayerReply(job, id, String(inp.mermaid ?? ''))
@@ -418,17 +432,6 @@ async function runTool($, name: string, inp: Record<string, unknown>): Promise<s
     const r = checkReply(job)
     logLine(job, `check: ${r.reply.split('\n')[0]}`)
     return r.reply
-  }
-  if (name === 'vr_diff') {
-    const path = String(inp.path ?? '')
-    const c = job.changes.find(x => x.path === path)
-    if (!c) return `"${path}" is not changed in this changeset. Changed files: ${job.changes.slice(0, 40).map(x => x.path).join(', ')}`
-    const r = await diffText($, { repo: job.repo, base: job.base, head: job.head }, path, !job.head && c.added === 0 && c.kind === 'A')
-    if ('error' in r) return `git diff failed: ${r.error}`
-    const PAGE = 30000
-    const pages = Math.max(1, Math.ceil(r.text.length / PAGE))
-    const page = Math.min(pages, Math.max(1, Number(inp.page ?? 1) || 1))
-    return `diff of ${path}, page ${page} of ${pages}${page < pages ? ' (ask for the next page)' : ''}:\n` + r.text.slice((page - 1) * PAGE, page * PAGE)
   }
   if (name === 'vr_write_notes') {
     let raw = inp.notes
@@ -442,6 +445,74 @@ async function runTool($, name: string, inp: Record<string, unknown>): Promise<s
   return `unknown tool ${name}`
 }
 
+// ---- questions from the Ask pane -------------------------------------------------------------
+
+let answerer: string | undefined // the agent answering the current question
+
+async function saveQA($) {
+  if (!ws?.changeset) return
+  await $.fs.write(`${ws.root}/qa.json`, JSON.stringify({ version: 1, history: ws.ask.history.filter(h => h.a !== undefined || h.error) }, null, 1))
+}
+
+async function loadQA($) {
+  if (!ws?.changeset || !(await $.fs.exists(`${ws.root}/qa.json`))) return
+  try {
+    const j = JSON.parse(String(await $.fs.read(`${ws.root}/qa.json`))) as { history?: unknown }
+    if (Array.isArray(j.history)) ws.ask.history = j.history.filter((h): h is typeof ws.ask.history[number] => !!h && typeof (h as { q?: unknown }).q === 'string')
+  } catch { /* a broken file starts the conversation afresh */ }
+}
+
+async function sendQuestion($) {
+  if (!ws?.askSubmit) return
+  const q = ws.askSubmit
+  ws.askSubmit = undefined
+  const entry = ws.ask.history[ws.ask.history.length - 1]!
+  const cwd = ws.changeset?.repo ?? (await $.session.cwd())
+  ws.ask.pending = { calls: 0, last: '' }
+  const r = await $.agent.spawn({
+    prompt: answerPrompt(focusOf(ws), q, ws.ask.history.slice(0, -1)),
+    description: `Answer: ${q.slice(0, 40)}`,
+    subagentType: 'visual-reviewer:vr-answerer',
+    cwd,
+  })
+  if (r.deny || !r.agentId) {
+    entry.error = `could not start the answer: ${r.deny ?? 'no agent id'}`
+    ws.ask.pending = undefined
+    return
+  }
+  answerer = r.agentId
+  ourAgents.add(r.agentId)
+  ws.ask.pending.agentId = r.agentId
+}
+
+async function onAnswer($, text: string) {
+  answerer = undefined
+  if (!ws) return
+  const entry = [...ws.ask.history].reverse().find(h => h.a === undefined && !h.error)
+  if (entry) {
+    if (text.trim()) entry.a = text.trim()
+    else entry.error = 'no answer came back'
+  }
+  ws.ask.pending = undefined
+  const p = ws.panes.find(x => x.kind === 'ask')
+  if (p) p.scrollY = 1e9
+  await saveQA($)
+  $.ui.invalidate('ui.render')
+}
+
+// The changeset the generator's or the answerer's tools work on.
+function toolScope(agentId: string | undefined): { repo: string; base: string; head?: string; changed: Map<string, { kind: string; added: number }>; generator: boolean } | undefined {
+  if (!agentId) return undefined
+  if (job && agentId === job.agentId) {
+    return { repo: job.repo, base: job.base, head: job.head, generator: true, changed: new Map(job.changes.map(c => [c.path, { kind: c.kind, added: c.added }])) }
+  }
+  if (ws?.changeset && agentId === answerer) {
+    const cs = ws.changeset
+    return { repo: cs.repo, base: cs.base, head: cs.head, generator: false, changed: new Map([...ws.files].map(([p, f]) => [p, { kind: ws!.untracked.has(p) ? 'A' : 'M', added: f.added }])) }
+  }
+  return undefined
+}
+
 // /vr: open, generate, or close
 async function vrCommand($, e): Promise<{ text?: string }> {
   const words = e.args.trim().split(/\s+/).filter(Boolean)
@@ -453,6 +524,14 @@ async function vrCommand($, e): Promise<{ text?: string }> {
     const text = closeWorkspace()
     $.ui.invalidate('ui.render')
     return { text }
+  }
+  if (args === 'pin') {
+    // the same workspace, drawn again at the bottom of the conversation
+    if (!ws || !rowId) return { text: 'visual-reviewer: no workspace is open' }
+    closedRows.add(rowId)
+    const err = await placeRow($)
+    $.ui.invalidate('ui.render')
+    return { text: err ?? '' }
   }
   const note = e.presentation && !e.presentation.isFullscreen
     ? 'visual-reviewer: clicks and keys need the fullscreen layout (/tui fullscreen); the workspace draws read-only here.'
@@ -483,7 +562,7 @@ export function register(on) {
     await $.command.register({
       name: 'vr',
       description: 'Visual review: layered architecture diagrams of a changeset (generated on first use)',
-      argumentHint: '[<branch> | <commit> | <a>..<b>] [--fresh] | close | demo',
+      argumentHint: '[<branch> | <commit> | <a>..<b>] [--fresh] | pin | close | demo',
     })
     for (const t of TOOLS) await $.tool.register(t)
     return next(e)
@@ -497,9 +576,10 @@ export function register(on) {
   // the generator's own tools: answered here, never by the engine
   on('tool.call', { tool: /^mcp__visual-reviewer__vr_/ }, async ($, e) => {
     const name = String(e.tool).slice(TOOL.length)
-    if (!job || e.agentId !== job.agentId) return { result: 'visual-reviewer: these tools belong to the /vr generator agents.' }
+    const scope = toolScope(e.agentId)
+    if (!scope) return { result: 'visual-reviewer: these tools belong to the agents /vr starts.' }
     const inp = ((e as { input?: unknown }).input ?? e) as Record<string, unknown>
-    const result = await runTool($, name, inp)
+    const result = await runTool($, name, inp, scope)
     redraw($)
     return { result }
   })
@@ -512,18 +592,24 @@ export function register(on) {
       const arg = String(i.file_path ?? i.pattern ?? i.path ?? i.id ?? '').replace(job.readRoot + '/', '')
       if (!String(e.tool).startsWith(TOOL)) logLine(job, `${e.tool} ${arg}`.trim())
       redraw($)
+    } else if (ws?.ask.pending && e.agentId && e.agentId === answerer) {
+      const i = e as unknown as Record<string, unknown>
+      ws.ask.pending.calls++
+      ws.ask.pending.last = `${String(e.tool).replace(TOOL, '')} ${String(i.file_path ?? i.pattern ?? i.path ?? '').replace((ws.changeset?.repo ?? '') + '/', '')}`.trim().slice(0, 60)
+      redraw($)
     }
     return next(e)
   })
 
   // the generator's agents read the project and write only through the tools above
   on('tool.check', async ($, e, next) => {
-    if (!job || !e.agentId || e.agentId !== job.agentId) return next(e)
-    if (String(e.tool).startsWith(TOOL)) return { decision: 'allow', reason: 'visual-reviewer generator tool' }
+    const scope = toolScope(e.agentId)
+    if (!scope) return next(e)
+    if (String(e.tool).startsWith(TOOL)) return { decision: 'allow', reason: 'visual-reviewer tool' }
     if (e.tool === 'Read' || e.tool === 'Grep' || e.tool === 'Glob') {
       const i = (e.input ?? {}) as Record<string, unknown>
       const p = String(i.file_path ?? i.path ?? '')
-      const inside = !p || p.startsWith(job.readRoot) || p.startsWith(job.repo) || !p.startsWith('/')
+      const inside = !p || p.startsWith(scope.repo) || (job ? p.startsWith(job.readRoot) : false) || !p.startsWith('/')
       if (inside) return { decision: 'allow', reason: 'visual-reviewer reads the project under review' }
     }
     return next(e)
@@ -536,13 +622,22 @@ export function register(on) {
     if (o?.kind === 'peer' || o?.kind === 'task-notification') {
       // the engine's envelope names the sending agent: <agent-message from="<agent id>">
       const from = o.from ?? /<agent-message from="([^"]+)"/.exec(String((e as { text?: unknown }).text ?? ''))?.[1]
-      if (from && ourAgents.has(from)) return { drop: 'visual-reviewer: its generator agent finished; the workspace shows the result' }
+      if (from && ourAgents.has(from)) return { drop: 'visual-reviewer: its agent finished; the workspace shows the result' }
+    }
+    // a question typed in the normal prompt while the workspace is open: tell the model what
+    // the reviewer is looking at, so "this" and "here" resolve
+    const text = String((e as { text?: unknown }).text ?? '')
+    if (o?.kind === 'composer' && ws?.changeset && rowId && !text.trimStart().startsWith('/')) {
+      const ctx = (e as { context?: readonly string[] }).context ?? []
+      return next({ ...e, context: [...ctx, promptContext(focusOf(ws))] })
     }
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (job && e.agentId && e.agentId === job.agentId) await onAgentDone($, String((e as { answer?: unknown }).answer ?? (e as { text?: unknown }).text ?? ''))
+    const said = String((e as { answer?: unknown }).answer ?? (e as { text?: unknown }).text ?? '')
+    if (job && e.agentId && e.agentId === job.agentId) await onAgentDone($, said)
+    else if (e.agentId && e.agentId === answerer) await onAnswer($, said)
     return next(e)
   })
 
@@ -597,15 +692,16 @@ export function register(on) {
       ws.width = Math.max(40, d.w)
     } else if (d.t === 'click') {
       clickRegion(ws, d.kind ?? 0, d.pane ?? -1, d.id ?? '')
-    } else if (d.t === 'key' && d.key === 'q') {
+    } else if (d.t === 'key' && d.key === 'q' && ws.panes[ws.focus]?.kind !== 'ask') {
       closeWorkspace()
       $.ui.invalidate('ui.render')
       return {}
     } else if (d.t === 'key' && d.key) {
-      if (!handleKey(ws, d.key)) return {}
+      if (!handleKey(ws, d.key, Boolean((d as { ctrl?: boolean }).ctrl))) return {}
     } else return {}
     await loadMissing($)
     $.ui.invalidate('ui.render')
+    if (ws?.askSubmit) await sendQuestion($)
     return {}
   })
 }

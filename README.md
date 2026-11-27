@@ -15,6 +15,7 @@ claude --plugin-dir /path/to/visual-reviewer      # in the repository to review
 /vr <commit>           that commit against its parent
 /vr <a>..<b>           a range
 /vr <...> --fresh      generate again, ignoring the caches
+/vr pin                draw the open workspace again at the bottom (after chatting)
 /vr close              close the workspace
 /vr demo               the bundled demo layers
 ```
@@ -27,6 +28,20 @@ In the workspace: click a box to select it (its note shows in the pane footer), 
 again to open its layer, or its diff at the bottom. `?` lists every key: `n`/`p` next
 change (or hunk), `u` unified / side-by-side diff, `x` close a pane, `[` `]` focus, `z` zoom,
 `hjkl` scroll, `f`/`b` page, `+`/`-` height, `q` close the whole workspace (or `/vr close`).
+
+## Asking about the review
+
+Press `a` (or click the Ask pane) and type a question; Enter sends it, Tab or a click on
+another pane goes back to navigating. The question carries what you are looking at: the
+focused pane, the selected box and its note, the open diff and the hunk on screen. So
+"why is this needed?" works. An agent on your default model reads the code and the diffs
+to answer; file references in the answer (`shipped.cpp:99`) are links that open that diff
+or source at the line. Questions and answers stay in the workspace, so nothing scrolls,
+and are kept with the review (`.visual-review/<changeset>/qa.json`).
+
+You can also ask in the normal prompt: while a workspace is open, the same "what you are
+looking at" travels with your message, unseen. Answers there add to the conversation and
+push the workspace up; `/vr pin` draws it again at the bottom, panes as you left them.
 
 Colours: NEW green, MOD yellow, DEL red, unchanged parts plain; in diffs, a brighter band
 marks the words that changed inside a line.

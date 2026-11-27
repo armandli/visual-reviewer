@@ -10,8 +10,9 @@ import type { Layer } from './mermaid.ts'
 import { INK } from './palette.ts'
 import { caseMatches, changedCases, isTestPath, parseCases, type RelatedTests, type TestCase } from './tests.ts'
 import { progressLines, type Job } from './gen.ts'
+import { draftLine, editDraft, newAsk, renderAsk, resolverFor, shortAbout, type AskState, type Focus } from './ask.ts'
 
-export type PaneKind = 'layer' | 'diff' | 'src' | 'help' | 'gen'
+export type PaneKind = 'layer' | 'diff' | 'src' | 'help' | 'gen' | 'ask'
 export type PaneState = {
   key: string
   kind: PaneKind
@@ -52,16 +53,19 @@ export type WS = {
   untracked: Set<string> // working-tree changesets: new files git does not track yet
   job?: Job // a generation in progress
   now: number
+  ask: AskState
+  askSubmit?: string // a question waiting for register.ts to send it
+  lookAt: number // the last pane focused that is not the Ask pane: what questions are about
 }
 
-export const HINT = 'click select · click again open · x close · [ ] focus · hjkl scroll · f/b page · n/p next · u view · z zoom · q close · ? help'
+export const HINT = 'click select · click again open · x close · [ ] focus · hjkl scroll · f/b page · n/p next · u view · z zoom · a ask · q close · ? help'
 
 export function newWorkspace(label: string, root: string, rootLayer: string, width: number, height: number): WS {
   return {
     label, root, rootLayer, focus: 0, zoom: false, width, height,
     panes: [{ key: 'layer:' + rootLayer, kind: 'layer', ref: rootLayer, scrollX: 0, scrollY: 0 }],
     layers: new Map(), diffs: new Map(), sources: new Map(), files: new Map(), diffMode: 'unified',
-    untracked: new Set(), now: 0,
+    untracked: new Set(), now: 0, ask: newAsk(), lookAt: 0,
   }
 }
 
@@ -190,6 +194,7 @@ const HELP: [string, number][] = [
   ['  + / -                 taller / shorter workspace', INK.TEXT],
   ['  ?                     this help', INK.TEXT],
   ['  q                     close the workspace (or /vr close)', INK.TEXT],
+  ['  a                     ask a question about what you are looking at (Tab or a click returns)', INK.TEXT],
   ['', INK.TEXT],
   ['Colours', INK.TITLE],
   ['  NEW added   MOD modified   DEL removed   plain = unchanged   dashed dim = outside this layer', INK.TEXT],
@@ -279,7 +284,59 @@ function layerView(ws: WS, p: PaneState): PaneView {
 
 const PROGRESS_INK = { title: INK.TITLE, text: INK.TEXT, muted: INK.MUTED, error: INK.DEL } as const
 
+// ---- what the reviewer is looking at -------------------------------------------------------
+
+function paneDescription(ws: WS, p: PaneState): string {
+  if (p.kind === 'layer') {
+    const l = ws.layers.get(p.ref)?.layer
+    return `layer "${p.ref}"${l?.title ? ` (${l.title})` : ''}${l?.summary ? ` — ${l.summary}` : ''}`
+  }
+  if (p.kind === 'diff') {
+    const m = ws.diffs.get(p.ref)?.model
+    const rows = p.hunkRows ?? []
+    let at = -1
+    rows.forEach((r, i) => { if (r <= p.scrollY + 2) at = i })
+    const hunk = m && at >= 0 ? m.rows[m.hunks[at]!]?.text : undefined
+    return `diff of ${p.ref}${m ? ` (+${m.added} −${m.removed})` : ''}${hunk ? `, scrolled to hunk ${at + 1} of ${rows.length}: ${hunk}` : ''}`
+  }
+  if (p.kind === 'src') return `source of ${p.ref}${p.mark ? `, lines ${p.mark[0]}–${p.mark[1]} marked` : ''}`
+  return p.kind
+}
+
+export function focusOf(ws: WS): Focus {
+  const cs = ws.changeset
+  const review = cs ? `${ws.label} (git diff ${cs.base}..${cs.head ?? 'working tree'}) in ${cs.repo}` : ws.label
+  const idx = ws.panes[ws.focus]?.kind === 'ask' ? ws.lookAt : ws.focus
+  const p = ws.panes[idx]
+  const f: Focus = { review, others: [], cache: cs ? ws.root : undefined }
+  if (p && p.kind !== 'ask' && p.kind !== 'help' && p.kind !== 'gen') f.pane = paneDescription(ws, p)
+  if (p?.kind === 'layer' && p.selected) {
+    const n = ws.layers.get(p.ref)?.layer?.nodes.find(x => x.id === p.selected)
+    if (n) {
+      const where = n.target?.startsWith('layer:') ? `opens layer "${n.target.slice(6)}"` : n.target ? `file ${n.target.replace(/^(diff|src):/, '')}` : ''
+      f.selected = [`box "${n.label.replace(/\n/g, ' ')}" [${n.status}]`, n.desc, where].filter(Boolean).join(' — ')
+    }
+  }
+  f.others = ws.panes.filter((q, i) => i !== idx && q.kind !== 'ask' && q.kind !== 'help' && q.kind !== 'gen').map(q => paneDescription(ws, q).split(' — ')[0]!)
+  return f
+}
+
+function askView(ws: WS, p: PaneState): PaneView {
+  const changed = [...ws.files.keys()]
+  const view: PaneView = {
+    key: p.key, title: 'Ask', scrollX: 0, scrollY: p.scrollY,
+    summary: `about: ${shortAbout(focusOf(ws))}`, prefWidth: 70,
+  }
+  view.build = (w) => {
+    const r = renderAsk(ws.ask, w, resolverFor(changed))
+    view.footer = ws.ask.pending ? '… answering' : draftLine(ws.ask, w - 2)
+    return { content: r.canvas, links: r.links }
+  }
+  return view
+}
+
 function paneView(ws: WS, p: PaneState): PaneView {
+  if (p.kind === 'ask') return askView(ws, p)
   if (p.kind === 'gen') {
     const lines = ws.job ? progressLines(ws.job, ws.now, Math.max(4, ws.height - 14)) : [['no generation', 'muted'] as const]
     const content = textCanvas(lines.map(([t, k]) => [t, PROGRESS_INK[k]] as [string, number]), Math.max(60, ws.width - 4))
@@ -369,6 +426,7 @@ export function clickRegion(ws: WS, kind: number, pi: number, id: string) {
   if (pi < 0 || pi >= ws.panes.length) return
   if (kind === Hit.Close) return closePane(ws, pi)
   ws.focus = pi
+  if (ws.panes[pi]?.kind !== 'ask') ws.lookAt = pi
   if (kind === Hit.Tab) { ws.zoom = false; return }
   if (kind === Hit.Link) {
     if (id === 'mode:split' || id === 'mode:unified') return setMode(ws, pi, id === 'mode:split' ? 'split' : 'unified')
@@ -422,6 +480,27 @@ export function scroll(ws: WS, pi: number, dx: number, dy: number) {
   p.scrollY = Math.max(0, Math.min(maxY, p.scrollY + dy))
 }
 
+// Opens the Ask pane (or focuses it), remembering what the reviewer was looking at.
+export function openAsk(ws: WS) {
+  if (ws.panes[ws.focus]?.kind !== 'ask') ws.lookAt = ws.focus
+  let at = ws.panes.findIndex(p => p.kind === 'ask')
+  if (at < 0) { ws.panes.push({ key: 'ask', kind: 'ask', ref: 'ask', scrollX: 0, scrollY: 1e9 }); at = ws.panes.length - 1 }
+  ws.focus = at
+  ws.zoom = false
+}
+
+// Queues the draft as a question; register.ts sends it.
+export function submitQuestion(ws: WS) {
+  const q = ws.ask.draft.trim()
+  if (!q || ws.ask.pending) { if (ws.ask.pending) ws.message = 'still answering the last question'; return }
+  ws.ask.history.push({ q, about: shortAbout(focusOf(ws)) })
+  ws.ask.draft = ''
+  ws.ask.cursor = 0
+  ws.askSubmit = q
+  const p = ws.panes.find(x => x.kind === 'ask')
+  if (p) p.scrollY = 1e9
+}
+
 export function toggleHelp(ws: WS) {
   const at = ws.panes.findIndex(p => p.kind === 'help')
   if (at >= 0) closePane(ws, at)
@@ -431,9 +510,21 @@ export function toggleHelp(ws: WS) {
 const pageOf = (ws: WS, pi: number) => Math.max(1, (frame(ws).viewports[pi]?.h ?? 10) - 2)
 
 // Returns true when the key did something.
-export function handleKey(ws: WS, key: string): boolean {
+export function handleKey(ws: WS, key: string, ctrl = false): boolean {
   ws.message = undefined
   const f = ws.focus
+  if (ws.panes[f]?.kind === 'ask') {
+    const r = editDraft(ws.ask, key, ctrl)
+    if (r === 'submit') { submitQuestion(ws); return true }
+    if (r === 'edit') return true
+    if (key === 'up') { scroll(ws, f, 0, -3); return true }
+    if (key === 'down') { scroll(ws, f, 0, 3); return true }
+    if (key === 'pageup') { scroll(ws, f, 0, -pageOf(ws, f)); return true }
+    if (key === 'pagedown') { scroll(ws, f, 0, pageOf(ws, f)); return true }
+    if (key === 'tab') { ws.focus = ws.lookAt; return true }
+    return false
+  }
+  if (key === 'a') { openAsk(ws); return true }
   switch (key) {
     case 'h': case 'left': scroll(ws, f, -6, 0); return true
     case 'l': case 'right': scroll(ws, f, 6, 0); return true
